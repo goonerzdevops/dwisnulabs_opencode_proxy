@@ -383,6 +383,18 @@ func (s *WarpStore) ActiveBurnedCount() int {
 
 // MarkBurned records a rejected IPv6 /64 prefix (or IP fallback), prunes expired entries, and persists to disk.
 func (s *WarpStore) MarkBurned(ip, prefix64, colo string, status int, reason string, dur time.Duration, src string) WarpBurnEntry {
+	entry, _ := s.markBurned(false, ip, prefix64, colo, status, reason, dur, src)
+	return entry
+}
+
+// MarkBurnedOnce records a rejected IPv6 /64 prefix only if that key is not already actively burned.
+// Returns (entry, true) when newly burned (or refreshed after expiry), or (existing, false) when
+// another concurrent request already burned the exact same prefix.
+func (s *WarpStore) MarkBurnedOnce(ip, prefix64, colo string, status int, reason string, dur time.Duration, src string) (WarpBurnEntry, bool) {
+	return s.markBurned(true, ip, prefix64, colo, status, reason, dur, src)
+}
+
+func (s *WarpStore) markBurned(dedup bool, ip, prefix64, colo string, status int, reason string, dur time.Duration, src string) (WarpBurnEntry, bool) {
 	now := time.Now()
 	if dur <= 0 {
 		dur = 12 * time.Hour
@@ -405,11 +417,16 @@ func (s *WarpStore) MarkBurned(ip, prefix64, colo string, status int, reason str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
+	if dedup && key != "" {
+		if existing, ok := s.burned[key]; ok && now.Before(existing.ExpiresAt) {
+			return existing, false
+		}
+	}
 	if key != "" {
 		s.burned[key] = entry
 		_ = atomicWriteJSON(s.burnedPath, s.burned, 0o644)
 	}
-	return entry
+	return entry, true
 }
 
 // ActiveBurned prunes expired entries and returns the active burned list sorted by earliest expiry.

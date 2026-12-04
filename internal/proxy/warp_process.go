@@ -43,15 +43,28 @@ type WarpTraceInfo struct {
 // It tracks active in-flight streams so retiring a tunnel waits for live responses to finish
 // cleanly instead of cutting SSE streams mid-flight.
 type WarpTunnelInstance struct {
-	Generation  uint64
-	Trace       WarpTraceInfo
-	ConnectedAt time.Time
-	tlsClient   tls_client.HttpClient
-	stdClient   *http.Client
-	inFlight    atomic.Int32
-	retiring    atomic.Bool
-	stopOnce    sync.Once
-	stopFn      func()
+	Generation      uint64
+	Trace           WarpTraceInfo
+	ConnectedAt     time.Time
+	tlsClient       tls_client.HttpClient
+	stdClient       *http.Client
+	inFlight        atomic.Int32
+	retiring        atomic.Bool
+	verifiedHealthy atomic.Bool
+	stopOnce        sync.Once
+	stopFn          func()
+}
+
+// MarkVerifiedHealthy records that this tunnel has served at least one HTTP 200 OK response.
+func (t *WarpTunnelInstance) MarkVerifiedHealthy() {
+	if t != nil {
+		t.verifiedHealthy.Store(true)
+	}
+}
+
+// IsVerifiedHealthy reports whether this tunnel has already proven healthy (HTTP 200 OK).
+func (t *WarpTunnelInstance) IsVerifiedHealthy() bool {
+	return t != nil && t.verifiedHealthy.Load()
 }
 
 // Acquire claims an in-flight slot on this tunnel. Returns false if the tunnel is retiring.

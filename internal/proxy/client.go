@@ -82,6 +82,9 @@ func (u *Upstream) SetSessionStore(store *SessionStore) {
 // SetWarpManager attaches the lazy WARP IPv6 fallback manager.
 func (u *Upstream) SetWarpManager(warp *WarpFallbackManager) {
 	u.warp = warp
+	if warp != nil {
+		warp.SetPool(u.pool)
+	}
 }
 
 // Warp returns the attached WARP IPv6 fallback manager (or nil if unconfigured).

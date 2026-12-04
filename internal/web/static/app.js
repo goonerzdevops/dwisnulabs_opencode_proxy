@@ -361,18 +361,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (elements.warpMetaLine) {
+      const nightTag = warp.night_hop_boost ? ` • 🌙 Night MaxHops: ${warp.effective_max_hops || 12}` : '';
       if (activeIP) {
         const p64 = warp.active_prefix64 || '-';
         const colo = warp.colo || '-';
         const ep = warp.endpoint || '-';
         const hs = warp.handshake_ms ? `${(warp.handshake_ms / 1000).toFixed(2)}s` : '-';
-        elements.warpMetaLine.textContent = `Prefix: ${p64} • Edge: ${colo} • EP: ${ep} • HS: ${hs}`;
+        elements.warpMetaLine.textContent = `Prefix: ${p64} • Edge: ${colo} • EP: ${ep} • HS: ${hs}${nightTag}`;
       } else if (warp.last_error) {
-        elements.warpMetaLine.textContent = `Last notice: ${warp.last_error}`;
+        elements.warpMetaLine.textContent = `Last notice: ${warp.last_error}${nightTag}`;
       } else {
         const binTxt = warp.wireproxy_ready ? 'wireproxy ready' : 'auto-download on demand';
         const devTxt = warp.device_registered ? 'device cached' : 'auto-register 1x';
-        elements.warpMetaLine.textContent = `Mode Lazy IPv6 • ${binTxt} • ${devTxt}`;
+        elements.warpMetaLine.textContent = `Mode Lazy IPv6 • ${binTxt} • ${devTxt}${nightTag}`;
       }
     }
 
@@ -393,8 +394,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (elements.warpIdleLine) {
       const idleRem = Math.max(0, (warp.idle_shutdown_in_seconds || 0) - elapsedSec);
-      if (state === 'ACTIVE' && idleRem > 0) {
+      if (state === 'ACTIVE' && warp.idle_held) {
         elements.warpIdleLine.style.display = 'block';
+        elements.warpIdleLine.style.color = 'var(--accent-green)';
+        elements.warpIdleLine.textContent = `🛡️ Tunnel sehat dipertahankan selama Direct cooldown (port socks5 :${warp.local_socks_port || '-'})`;
+      } else if (state === 'ACTIVE' && idleRem > 0) {
+        elements.warpIdleLine.style.display = 'block';
+        elements.warpIdleLine.style.color = '#fbbf24';
         elements.warpIdleLine.textContent = `Auto-stop idle dalam: ${formatCountdownID(idleRem)} (port socks5 :${warp.local_socks_port || '-'})`;
       } else {
         elements.warpIdleLine.style.display = 'none';
@@ -500,6 +506,9 @@ document.addEventListener('DOMContentLoaded', () => {
           } else if (evType === 'direct_recovered') {
             evColor = '#34d399';
             evLabel = '🌐 direct_recovered';
+          } else if (evType === 'idle_hold') {
+            evColor = '#34d399';
+            evLabel = '🛡️ idle_hold';
           }
           const httpTxt = ev.http_status ? `HTTP ${ev.http_status}` : '-';
           const hsLat = (ev.handshake_ms || ev.latency_ms)

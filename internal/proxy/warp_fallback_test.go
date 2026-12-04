@@ -1001,3 +1001,369 @@ func TestRotateRetryDoesNotAbortPrematurelyOnProbeMiss(t *testing.T) {
 		t.Fatalf("expected 3 total launches across 2 rotation rounds, got %d", launchSeq.Load())
 	}
 }
+
+func TestDynamicNightMaxHops(t *testing.T) {
+	cfg := config.Default()
+	cfg.WarpFallbackEnabled = true
+	cfg.WarpMaxHops = 6
+
+	wm := NewWarpFallbackManager(t.TempDir(), nil)
+	defer wm.Close()
+	wm.store.registerFn = func(ctx context.Context) (*WarpDevice, error) {
+		return mockWarpDevice(), nil
+	}
+
+	// 1. Verify daytime vs nighttime calculation across burned pool sizes.
+	loc := time.FixedZone("WIB", 7*3600)
+	wm.mu.Lock()
+	wm.nowFn = func() time.Time { return time.Date(2026, 12, 4, 14, 30, 0, 0, loc) }
+	wm.mu.Unlock()
+	if h, night := wm.effectiveMaxHops(cfg, 30); h != 6 || night {
+		t.Fatalf("expected daytime effectiveMaxHops=(6, false), got (%d, %v)", h, night)
+	}
+
+	wm.mu.Lock()
+	wm.nowFn = func() time.Time { return time.Date(2026, 12, 3, 23, 25, 0, 0, loc) }
+	wm.mu.Unlock()
+	if h, night := wm.effectiveMaxHops(cfg, 0); h != 12 || !night {
+		t.Fatalf("expected night (0 burned) effectiveMaxHops=(12, true), got (%d, %v)", h, night)
+	}
+	if h, night := wm.effectiveMaxHops(cfg, 10); h != 13 || !night {
+		t.Fatalf("expected night (10 burned) effectiveMaxHops=(13, true), got (%d, %v)", h, night)
+	}
+	if h, night := wm.effectiveMaxHops(cfg, 18); h != 14 || !night {
+		t.Fatalf("expected night (18 burned) effectiveMaxHops=(14, true), got (%d, %v)", h, night)
+	}
+	if h, night := wm.effectiveMaxHops(cfg, 28); h != 15 || !night {
+		t.Fatalf("expected night (28 burned) effectiveMaxHops=(15, true), got (%d, %v)", h, night)
+	}
+
+	// 2. Live Send during night window: first 9 upstream attempts return 429, 10th returns 200 OK.
+	// With daytime cap (6) this would exhaust at attempt 7, but dynamic night hops (12-15) must succeed!
+	var launchSeq, upstreamHits atomic.Int32
+	wm.launcherFn = func(ctx context.Context, cfg config.Config, store *WarpStore, dev *WarpDevice, endpoint string) (*WarpTunnelInstance, error) {
+		n := launchSeq.Add(1)
+		prefix := fmt.Sprintf("2a09:bac5:3a04:%x::/64", 200+n)
+		ip := fmt.Sprintf("2a09:bac5:3a04:%x::1", 200+n)
+		client := &http.Client{
+			Transport: &mockRoundTripper{
+				roundTrip: func(req *http.Request) (*http.Response, error) {
+					hit := upstreamHits.Add(1)
+					rec := httptest.NewRecorder()
+					if hit <= 9 {
+						rec.Header().Set("Retry-After", "28800")
+						rec.WriteHeader(http.StatusTooManyRequests)
+						rec.WriteString(`{"type":"error","error":{"type":"FreeUsageLimitError","message":"quota exhausted"}}`)
+						return rec.Result(), nil
+					}
+					rec.WriteHeader(http.StatusOK)
+					rec.WriteString(`{"ok":true}`)
+					return rec.Result(), nil
+				},
+			},
+		}
+		return &WarpTunnelInstance{
+			Trace: WarpTraceInfo{
+				IP:          ip,
+				Prefix64:    prefix,
+				Colo:        "SIN",
+				WarpStatus:  "on",
+				Endpoint:    endpoint,
+				HandshakeMs: 330,
+			},
+			ConnectedAt: wm.now(),
+			stdClient:   client,
+			stopFn:      func() {},
+		}, nil
+	}
+
+	reqFactory := func(fp Fingerprint) (*http.Request, error) {
+		return http.NewRequest(http.MethodPost, "https://opencode.ai/test", nil)
+	}
+	resp, err := wm.Send(context.Background(), cfg, reqFactory, Fingerprint{SessionID: GenerateSessionID(time.Now().UnixMilli())}, nil)
+	if err != nil {
+		t.Fatalf("night dynamic hop Send error: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on 10th attempt during night window, got %d", resp.StatusCode)
+	}
+	if upstreamHits.Load() != 10 {
+		t.Fatalf("expected 10 upstream attempts (9 burned + 1 clean) during night window, got %d", upstreamHits.Load())
+	}
+
+	st := wm.Status(cfg, nil)
+	warpMap := st["warp"].(map[string]any)
+	if boost, _ := warpMap["night_hop_boost"].(bool); !boost {
+		t.Fatalf("expected Status().warp.night_hop_boost=true during night window, got %+v", warpMap)
+	}
+	if eff, _ := warpMap["effective_max_hops"].(int); eff < 12 || eff > 15 {
+		t.Fatalf("expected effective_max_hops in [12,15], got %v", eff)
+	}
+
+	// 3. Verify daytime cap stops at cfg.WarpMaxHops (6 hops = 7 attempts) when every prefix returns 429.
+	wmDay := NewWarpFallbackManager(t.TempDir(), nil)
+	defer wmDay.Close()
+	wmDay.mu.Lock()
+	wmDay.nowFn = func() time.Time { return time.Date(2026, 12, 4, 14, 30, 0, 0, loc) }
+	wmDay.mu.Unlock()
+	wmDay.store.registerFn = func(ctx context.Context) (*WarpDevice, error) {
+		return mockWarpDevice(), nil
+	}
+	var dayLaunch, dayHits atomic.Int32
+	wmDay.launcherFn = func(ctx context.Context, cfg config.Config, store *WarpStore, dev *WarpDevice, endpoint string) (*WarpTunnelInstance, error) {
+		n := dayLaunch.Add(1)
+		prefix := fmt.Sprintf("2a09:bac5:3a05:%x::/64", 300+n)
+		ip := fmt.Sprintf("2a09:bac5:3a05:%x::1", 300+n)
+		client := &http.Client{
+			Transport: &mockRoundTripper{
+				roundTrip: func(req *http.Request) (*http.Response, error) {
+					dayHits.Add(1)
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Retry-After", "28800")
+					rec.WriteHeader(http.StatusTooManyRequests)
+					rec.WriteString(`{"type":"error","error":{"type":"FreeUsageLimitError","message":"quota exhausted"}}`)
+					return rec.Result(), nil
+				},
+			},
+		}
+		return &WarpTunnelInstance{
+			Trace: WarpTraceInfo{
+				IP:          ip,
+				Prefix64:    prefix,
+				Colo:        "SIN",
+				WarpStatus:  "on",
+				Endpoint:    endpoint,
+				HandshakeMs: 330,
+			},
+			ConnectedAt: wmDay.now(),
+			stdClient:   client,
+			stopFn:      func() {},
+		}, nil
+	}
+	dayResp, err := wmDay.Send(context.Background(), cfg, reqFactory, Fingerprint{SessionID: GenerateSessionID(time.Now().UnixMilli())}, nil)
+	if err != nil {
+		t.Fatalf("daytime Send returned unexpected error: %v", err)
+	}
+	dayResp.Body.Close()
+	if dayResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after daytime max_hops=6 exhausted, got %d", dayResp.StatusCode)
+	}
+	if dayHits.Load() != 7 {
+		t.Fatalf("expected daytime Send to stop after 7 attempts (1 initial + 6 hops), got %d", dayHits.Load())
+	}
+}
+
+func TestReaperHoldsVerifiedHealthyTunnelDuringDirectCooldown(t *testing.T) {
+	cfg := config.Default()
+	cfg.AntiAbuseEnabled = false
+	cfg.WarpFallbackEnabled = true
+	cfg.WarpIdleShutdownMinutes = 30
+
+	loc := time.FixedZone("WIB", 7*3600)
+	curTime := time.Date(2026, 12, 4, 0, 10, 0, 0, loc)
+	var timeMu sync.Mutex
+	getNow := func() time.Time {
+		timeMu.Lock()
+		defer timeMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		timeMu.Lock()
+		curTime = curTime.Add(d)
+		timeMu.Unlock()
+	}
+
+	up := NewUpstream(cfg, nil)
+	wm := NewWarpFallbackManager(t.TempDir(), nil)
+	defer wm.Close()
+	wm.mu.Lock()
+	wm.nowFn = getNow
+	wm.mu.Unlock()
+	wm.SyncConfig(cfg)
+	wm.store.registerFn = func(ctx context.Context) (*WarpDevice, error) {
+		return mockWarpDevice(), nil
+	}
+
+	var stopCount atomic.Int32
+	wm.launcherFn = func(ctx context.Context, cfg config.Config, store *WarpStore, dev *WarpDevice, endpoint string) (*WarpTunnelInstance, error) {
+		client := &http.Client{
+			Transport: &mockRoundTripper{
+				roundTrip: func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.WriteHeader(http.StatusOK)
+					rec.WriteString(`{"ok":true}`)
+					return rec.Result(), nil
+				},
+			},
+		}
+		return &WarpTunnelInstance{
+			Trace: WarpTraceInfo{
+				IP:          "2a09:bac5:3a02:18d2::279:7e",
+				Prefix64:    "2a09:bac5:3a02:18d2::/64",
+				Colo:        "SIN",
+				WarpStatus:  "on",
+				Endpoint:    endpoint,
+				HandshakeMs: 350,
+			},
+			ConnectedAt: getNow(),
+			stdClient:   client,
+			stopFn: func() {
+				stopCount.Add(1)
+			},
+		}, nil
+	}
+	up.SetWarpManager(wm)
+
+	// Put primary direct into long cooldown and serve 1 verified HTTP 200 over WARP.
+	up.pool.MarkCooldownWithMeta(0, 6*time.Hour, "header:Retry-After", "HTTP 429 FreeUsageLimitError")
+	reqFactory := func(fp Fingerprint) (*http.Request, error) {
+		return http.NewRequest(http.MethodPost, "https://opencode.ai/test", nil)
+	}
+	resp, err := wm.Send(context.Background(), cfg, reqFactory, Fingerprint{SessionID: GenerateSessionID(time.Now().UnixMilli())}, nil)
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	resp.Body.Close()
+
+	// Advance clock 45 minutes (> 30m idleTimeout) while direct is STILL in cooldown.
+	advance(45 * time.Minute)
+	wm.reapIdleOnce()
+	wm.reapIdleOnce() // repeated ticks must NOT stop or spam idle_hold events!
+
+	if stopCount.Load() != 0 {
+		t.Fatalf("expected verified healthy tunnel to be HELD during direct cooldown, got stopCount=%d", stopCount.Load())
+	}
+	st := wm.Status(cfg, up.pool)
+	warpMap := st["warp"].(map[string]any)
+	if held, _ := warpMap["idle_held"].(bool); !held {
+		t.Fatalf("expected warp.idle_held=true while direct is in cooldown, got %+v", warpMap)
+	}
+	holdEvents := 0
+	for _, ev := range st["recent_events"].([]WarpLogEntry) {
+		if ev.Event == "idle_hold" {
+			holdEvents++
+		}
+	}
+	if holdEvents != 1 {
+		t.Fatalf("expected exactly 1 idle_hold event (no log spam), got %d", holdEvents)
+	}
+
+	// Once direct cooldown clears, next reap tick must cleanly stop the idle WARP tunnel!
+	up.pool.ClearCooldown()
+	wm.reapIdleOnce()
+	if stopCount.Load() != 1 {
+		t.Fatalf("expected idle tunnel to stop once direct cooldown expired, got stopCount=%d", stopCount.Load())
+	}
+}
+
+func TestConcurrent429DeduplicatesMarkBurnedAndLog(t *testing.T) {
+	cfg := config.Default()
+	cfg.WarpFallbackEnabled = true
+	cfg.WarpMaxHops = 4
+
+	wm := NewWarpFallbackManager(t.TempDir(), nil)
+	defer wm.Close()
+	wm.store.registerFn = func(ctx context.Context) (*WarpDevice, error) {
+		return mockWarpDevice(), nil
+	}
+
+	const workers = 5
+	var launchSeq atomic.Int32
+	var tun1Arrived atomic.Int32
+	allOnTun1 := make(chan struct{})
+	var closeBarrier sync.Once
+
+	wm.launcherFn = func(ctx context.Context, cfg config.Config, store *WarpStore, dev *WarpDevice, endpoint string) (*WarpTunnelInstance, error) {
+		n := launchSeq.Add(1)
+		prefix := "2a09:bac5:3a06:1d05::/64"
+		ip := "2a09:bac5:3a06:1d05::2e4:ee"
+		if n >= 2 {
+			prefix = fmt.Sprintf("2a09:bac5:3a02:%x::/64", 1800+n)
+			ip = fmt.Sprintf("2a09:bac5:3a02:%x::1", 1800+n)
+		}
+		client := &http.Client{
+			Transport: &mockRoundTripper{
+				roundTrip: func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					if n == 1 {
+						// Hold until all concurrent workers have entered Tunnel 1 simultaneously!
+						if tun1Arrived.Add(1) >= workers {
+							closeBarrier.Do(func() { close(allOnTun1) })
+						}
+						select {
+						case <-allOnTun1:
+						case <-time.After(2 * time.Second):
+						}
+						rec.Header().Set("Retry-After", "25654")
+						rec.WriteHeader(http.StatusTooManyRequests)
+						rec.WriteString(`{"type":"error","error":{"type":"FreeUsageLimitError","message":"quota reached"}}`)
+						return rec.Result(), nil
+					}
+					rec.WriteHeader(http.StatusOK)
+					rec.WriteString(`{"ok":true}`)
+					return rec.Result(), nil
+				},
+			},
+		}
+		return &WarpTunnelInstance{
+			Trace: WarpTraceInfo{
+				IP:          ip,
+				Prefix64:    prefix,
+				Colo:        "SIN",
+				WarpStatus:  "on",
+				Endpoint:    endpoint,
+				HandshakeMs: 340,
+			},
+			ConnectedAt: time.Now(),
+			stdClient:   client,
+			stopFn:      func() {},
+		}, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			reqFactory := func(fp Fingerprint) (*http.Request, error) {
+				return http.NewRequest(http.MethodPost, "https://opencode.ai/test", nil)
+			}
+			resp, err := wm.Send(context.Background(), cfg, reqFactory, Fingerprint{SessionID: GenerateSessionID(time.Now().UnixMilli())}, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				errCh <- fmt.Errorf("expected 200 OK after rotation, got %d", resp.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("worker failed: %v", err)
+	}
+
+	stats := wm.Store().Stats()
+	if stats.TotalBurned429 != 1 {
+		t.Fatalf("expected deduplicated TotalBurned429=1 across %d concurrent 429s on same tunnel, got %d", workers, stats.TotalBurned429)
+	}
+	if stats.TotalOK200 != workers {
+		t.Fatalf("expected TotalOK200=%d, got %d", workers, stats.TotalOK200)
+	}
+	if launchSeq.Load() != 2 {
+		t.Fatalf("expected Single-Flight rotation to launch exactly 2 tunnels (1 burned + 1 clean), got %d", launchSeq.Load())
+	}
+	burnEvents := 0
+	for _, ev := range wm.Store().RecentEvents(20) {
+		if ev.Event == "hop_burned" && ev.Prefix64 == "2a09:bac5:3a06:1d05::/64" {
+			burnEvents++
+		}
+	}
+	if burnEvents != 1 {
+		t.Fatalf("expected exactly 1 hop_burned event for 2a09:bac5:3a06:1d05::/64, got %d", burnEvents)
+	}
+}

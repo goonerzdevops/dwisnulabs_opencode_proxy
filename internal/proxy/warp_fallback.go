@@ -58,6 +58,7 @@ type WarpFallbackManager struct {
 	hopMu sync.Mutex // serializes tunnel transitions (Single-Flight Epoch Lock)
 
 	mu                 sync.Mutex
+	pool               *ProxyPool
 	state              WarpState
 	active             *WarpTunnelInstance
 	standby            *WarpTunnelInstance
@@ -72,10 +73,12 @@ type WarpFallbackManager struct {
 	exhaustedUntil     time.Time
 	consecutive403     int
 	loggedGen          uint64
+	idleHoldLoggedGen  uint64
 	closed             bool
 	stopCh             chan struct{}
 
 	launcherFn WarpTunnelLauncher
+	nowFn      func() time.Time
 }
 
 // NewWarpFallbackManager creates a lazy WARP IPv6 fallback manager.
@@ -92,9 +95,57 @@ func NewWarpFallbackManager(baseDir string, logger *log.Logger) *WarpFallbackMan
 		endpointPenalty: make(map[string]time.Time),
 		stopCh:          make(chan struct{}),
 		launcherFn:      startWireproxyTunnel,
+		nowFn:           time.Now,
 	}
 	go m.reaperLoop()
 	return m
+}
+
+// SetPool binds the primary ProxyPool so reaperLoop and Status can determine whether
+// primary direct egress is still in cooldown before tearing down verified healthy WARP tunnels.
+func (m *WarpFallbackManager) SetPool(pool *ProxyPool) {
+	m.mu.Lock()
+	m.pool = pool
+	m.mu.Unlock()
+}
+
+func (m *WarpFallbackManager) nowLocked() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *WarpFallbackManager) now() time.Time {
+	m.mu.Lock()
+	t := m.nowLocked()
+	m.mu.Unlock()
+	return t
+}
+
+// effectiveMaxHops computes the active hop limit for the current local time.
+// During daytime (07:00-20:59 local) it honors cfg.WarpMaxHops (default 6).
+// During nighttime (21:00-06:59 local, before the 00:00 UTC / 07:00 WIB daily reset)
+// when shared Cloudflare WARP SIN prefixes are crowded, it dynamically expands the
+// budget to 12-15 hops based on active burned prefixes while preserving any higher user config.
+func (m *WarpFallbackManager) effectiveMaxHops(cfg config.Config, burnedCount int) (int, bool) {
+	base := cfg.WarpMaxHops
+	if base <= 0 {
+		base = 6
+	}
+	hour := m.now().Hour()
+	if hour >= 7 && hour < 21 {
+		return base, false
+	}
+	extra := burnedCount / 8
+	if extra > 3 {
+		extra = 3
+	}
+	nightHops := 12 + extra
+	if base > nightHops {
+		return base, true
+	}
+	return nightHops, true
 }
 
 // SetWarmStandby enables or disables background pre-warming of 1 spare WARP IPv6 tunnel
@@ -195,14 +246,15 @@ func (m *WarpFallbackManager) SendWithOptions(
 	sessionStore *SessionStore,
 	opts WarpSendOptions,
 ) (*http.Response, error) {
+	now := m.now()
 	m.mu.Lock()
-	if !m.exhaustedUntil.IsZero() && !time.Now().After(m.exhaustedUntil) {
-		rem := time.Until(m.exhaustedUntil).Round(time.Second)
+	if !m.exhaustedUntil.IsZero() && !now.After(m.exhaustedUntil) {
+		rem := m.exhaustedUntil.Sub(now).Round(time.Second)
 		lastErr := m.lastError
 		m.mu.Unlock()
 		return nil, fmt.Errorf("WARP IPv6 fallback temporarily exhausted (%s, cooldown %s left)", lastErr, rem)
 	}
-	if !m.exhaustedUntil.IsZero() && time.Now().After(m.exhaustedUntil) {
+	if !m.exhaustedUntil.IsZero() && now.After(m.exhaustedUntil) {
 		m.exhaustedUntil = time.Time{}
 		if m.state == WarpStateExhausted {
 			m.state = WarpStateDormant
@@ -210,10 +262,8 @@ func (m *WarpFallbackManager) SendWithOptions(
 	}
 	m.mu.Unlock()
 
-	maxHops := cfg.WarpMaxHops
-	if maxHops <= 0 {
-		maxHops = 6
-	}
+	burnedCount := m.store.ActiveBurnedCount()
+	maxHops, nightMode := m.effectiveMaxHops(cfg, burnedCount)
 
 	var lastResp *http.Response
 	var failedGen uint64
@@ -222,6 +272,22 @@ func (m *WarpFallbackManager) SendWithOptions(
 	const maxRotateFailures = 2
 
 	for hop := 0; hop <= maxHops; hop++ {
+		if hop > 0 {
+			checkNow := m.now()
+			m.mu.Lock()
+			stillExhausted := !m.exhaustedUntil.IsZero() && checkNow.Before(m.exhaustedUntil)
+			m.mu.Unlock()
+			if stillExhausted {
+				if lastResp != nil {
+					return lastResp, nil
+				}
+				return nil, fmt.Errorf("WARP IPv6 fallback temporarily exhausted")
+			}
+			if hop == 1 && nightMode {
+				m.logger.Printf("[warp-fallback] night window active (%02d:%02d): dynamic max_hops=%d (config=%d, burned=%d)",
+					checkNow.Hour(), checkNow.Minute(), maxHops, cfg.WarpMaxHops, m.store.ActiveBurnedCount())
+			}
+		}
 		tun, err := m.ensureOrRotateTunnel(ctx, cfg, hop > 0, failedGen)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, errVPNConflict) {
@@ -303,7 +369,8 @@ func (m *WarpFallbackManager) SendWithOptions(
 			return resp, nil
 		}
 
-		// 3. Quota 429 or 403 on this WARP /64: burn prefix, log audit, mint fresh SessionID, and hop!
+		// 3. Quota 429 or 403 on this WARP /64: burn prefix once (deduplicated across concurrent hits),
+		// log audit, mint fresh SessionID, and hop!
 		fallbackBurn := time.Duration(cfg.WarpBurnHours) * time.Hour
 		if fallbackBurn <= 0 {
 			fallbackBurn = 12 * time.Hour
@@ -311,22 +378,24 @@ func (m *WarpFallbackManager) SendWithOptions(
 		burnDur, burnSrc := ParseRetryAfter(resp.Header, fallbackBurn)
 		reason := classifyRejectionReason(resp.StatusCode, bodyBytes)
 
-		m.store.MarkBurned(tun.Trace.IP, tun.Trace.Prefix64, tun.Trace.Colo, resp.StatusCode, reason, burnDur, burnSrc)
-		m.store.AppendLog(WarpLogEntry{
-			Event:         "hop_burned",
-			Endpoint:      tun.Trace.Endpoint,
-			IP:            tun.Trace.IP,
-			Prefix64:      tun.Trace.Prefix64,
-			Colo:          tun.Trace.Colo,
-			HTTPStatus:    resp.StatusCode,
-			RetryAfterSec: int(burnDur.Seconds()),
-			ExpireSource:  burnSrc,
-			Reason:        reason,
-			HandshakeMs:   tun.Trace.HandshakeMs,
-			LatencyMs:     latencyMs,
-		})
-		m.logger.Printf("[warp-fallback] burned %s (%s) on HTTP %d (%s, expires in %s via %s)",
-			tun.Trace.Prefix64, tun.Trace.IP, resp.StatusCode, reason, burnDur.Round(time.Second), burnSrc)
+		_, newlyBurned := m.store.MarkBurnedOnce(tun.Trace.IP, tun.Trace.Prefix64, tun.Trace.Colo, resp.StatusCode, reason, burnDur, burnSrc)
+		if newlyBurned {
+			m.store.AppendLog(WarpLogEntry{
+				Event:         "hop_burned",
+				Endpoint:      tun.Trace.Endpoint,
+				IP:            tun.Trace.IP,
+				Prefix64:      tun.Trace.Prefix64,
+				Colo:          tun.Trace.Colo,
+				HTTPStatus:    resp.StatusCode,
+				RetryAfterSec: int(burnDur.Seconds()),
+				ExpireSource:  burnSrc,
+				Reason:        reason,
+				HandshakeMs:   tun.Trace.HandshakeMs,
+				LatencyMs:     latencyMs,
+			})
+			m.logger.Printf("[warp-fallback] burned %s (%s) on HTTP %d (%s, expires in %s via %s)",
+				tun.Trace.Prefix64, tun.Trace.IP, resp.StatusCode, reason, burnDur.Round(time.Second), burnSrc)
+		}
 
 		if currentFP.SessionID != "" {
 			InvalidateSession(currentFP.SessionID, sessionStore)
@@ -340,31 +409,34 @@ func (m *WarpFallbackManager) SendWithOptions(
 
 		// Circuit breaker: 3 consecutive 403 across distinct /64 prefixes
 		if resp.StatusCode == http.StatusForbidden {
-			m.mu.Lock()
-			m.consecutive403++
-			c403 := m.consecutive403
-			if c403 >= 3 {
-				m.state = WarpStateExhausted
-				m.lastError = "3 consecutive HTTP 403 Forbidden responses across WARP IPv6 prefixes"
-				m.exhaustedUntil = time.Now().Add(15 * time.Minute)
+			if newlyBurned {
+				m.mu.Lock()
+				m.consecutive403++
+				c403 := m.consecutive403
+				if c403 >= 3 {
+					m.state = WarpStateExhausted
+					m.lastError = "3 consecutive HTTP 403 Forbidden responses across WARP IPv6 prefixes"
+					m.exhaustedUntil = m.now().Add(15 * time.Minute)
+				}
+				m.mu.Unlock()
+				if c403 >= 3 {
+					m.Stop("circuit_breaker_403")
+					return lastResp, nil
+				}
 			}
-			m.mu.Unlock()
-			if c403 >= 3 {
-				m.Stop("circuit_breaker_403")
-				return lastResp, nil
-			}
-		} else {
+		} else if newlyBurned {
 			m.mu.Lock()
 			m.consecutive403 = 0
 			m.mu.Unlock()
 		}
 	}
 
+	exhaustNow := m.now()
 	m.mu.Lock()
 	old := m.active
 	m.active = nil
 	m.state = WarpStateExhausted
-	m.exhaustedUntil = time.Now().Add(15 * time.Second)
+	m.exhaustedUntil = exhaustNow.Add(15 * time.Second)
 	m.lastError = fmt.Sprintf("exhausted %d WARP IPv6 hops without finding quota-free /64", maxHops)
 	m.mu.Unlock()
 	if old != nil {
@@ -445,10 +517,15 @@ func (m *WarpFallbackManager) Status(cfg config.Config, pool *ProxyPool) map[str
 		directInfo = pool.PrimaryDirectStatus()
 	}
 
+	now := m.now()
 	m.mu.Lock()
-	if m.state == WarpStateExhausted && !m.exhaustedUntil.IsZero() && time.Now().After(m.exhaustedUntil) {
+	if m.state == WarpStateExhausted && !m.exhaustedUntil.IsZero() && now.After(m.exhaustedUntil) {
 		m.exhaustedUntil = time.Time{}
 		m.state = WarpStateDormant
+	}
+	effPool := pool
+	if effPool == nil {
+		effPool = m.pool
 	}
 	state := m.state
 	if !cfg.WarpFallbackEnabled && m.active == nil {
@@ -460,7 +537,11 @@ func (m *WarpFallbackManager) Status(cfg config.Config, pool *ProxyPool) map[str
 	gen := m.generation
 	lastUsed := m.lastUsedAt
 	lastErr := m.lastError
+	idleHeld := m.shouldHoldIdleTunnelLocked(active, effPool)
 	m.mu.Unlock()
+
+	burnedActive := m.store.ActiveBurned()
+	effMaxHops, nightBoost := m.effectiveMaxHops(cfg, len(burnedActive))
 
 	activeRoute := "direct"
 	if active != nil && state == WarpStateActive {
@@ -480,6 +561,9 @@ func (m *WarpFallbackManager) Status(cfg config.Config, pool *ProxyPool) map[str
 		"handshake_ms":             0,
 		"connected_since":          "",
 		"idle_shutdown_in_seconds": 0,
+		"idle_held":                idleHeld,
+		"effective_max_hops":       effMaxHops,
+		"night_hop_boost":          nightBoost,
 		"wireproxy_ready":          m.isWireproxyBinaryPresent(cfg),
 		"device_registered":        m.store.HasDevice(),
 		"last_error":               lastErr,
@@ -509,7 +593,7 @@ func (m *WarpFallbackManager) Status(cfg config.Config, pool *ProxyPool) map[str
 		if refTime.IsZero() {
 			refTime = active.ConnectedAt
 		}
-		rem := int(idleDur.Seconds() - time.Since(refTime).Seconds())
+		rem := int(idleDur.Seconds() - now.Sub(refTime).Seconds())
 		if rem < 0 {
 			rem = 0
 		}
@@ -525,7 +609,6 @@ func (m *WarpFallbackManager) Status(cfg config.Config, pool *ProxyPool) map[str
 		warpInfo["standby_endpoint"] = standby.Trace.Endpoint
 	}
 
-	burnedActive := m.store.ActiveBurned()
 	healthyIPs := m.store.HealthyList(activePrefix, standbyPrefix)
 	healthyCleanCount := 0
 	for _, h := range healthyIPs {
@@ -656,7 +739,7 @@ func (m *WarpFallbackManager) rotateFromGeneration(ctx context.Context, cfg conf
 			old := m.active
 			m.active = cand
 			m.state = WarpStateActive
-			m.lastUsedAt = time.Now()
+			m.lastUsedAt = m.nowLocked()
 			m.lastError = ""
 			m.exhaustedUntil = time.Time{}
 			m.mu.Unlock()
@@ -754,7 +837,7 @@ func (m *WarpFallbackManager) rotateFromGeneration(ctx context.Context, cfg conf
 		old := m.active
 		m.active = candidate
 		m.state = WarpStateActive
-		m.lastUsedAt = time.Now()
+		m.lastUsedAt = m.nowLocked()
 		m.lastError = ""
 		m.exhaustedUntil = time.Time{}
 		m.mu.Unlock()
@@ -1038,8 +1121,10 @@ func (m *WarpFallbackManager) doThroughTunnel(ctx context.Context, tun *WarpTunn
 }
 
 func (m *WarpFallbackManager) markSuccess(tun *WarpTunnelInstance, latencyMs int64, cfg config.Config) {
+	tun.MarkVerifiedHealthy()
+	now := m.now()
 	m.mu.Lock()
-	m.lastUsedAt = time.Now()
+	m.lastUsedAt = now
 	m.consecutive403 = 0
 	firstForGen := m.loggedGen != tun.Generation
 	if firstForGen {
@@ -1060,6 +1145,17 @@ func (m *WarpFallbackManager) markSuccess(tun *WarpTunnelInstance, latencyMs int
 	m.triggerStandbyWarmAsync(cfg)
 }
 
+func (m *WarpFallbackManager) shouldHoldIdleTunnelLocked(active *WarpTunnelInstance, pool *ProxyPool) bool {
+	if active == nil || pool == nil {
+		return false
+	}
+	if !active.IsVerifiedHealthy() || !pool.IsPrimaryInCooldown() {
+		return false
+	}
+	_, burned := m.store.IsBurned(active.Trace.Prefix64)
+	return !burned
+}
+
 func (m *WarpFallbackManager) reaperLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -1068,27 +1164,65 @@ func (m *WarpFallbackManager) reaperLoop() {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			m.mu.Lock()
-			active := m.active
-			lastUsed := m.lastUsedAt
-			idleTimeout := m.idleTimeout
-			m.mu.Unlock()
-			if active == nil {
-				continue
-			}
-			if idleTimeout <= 0 {
-				idleTimeout = 30 * time.Minute
-			}
-			ref := lastUsed
-			if ref.IsZero() {
-				ref = active.ConnectedAt
-			}
-			if time.Since(ref) > idleTimeout {
-				m.logger.Printf("[warp-fallback] tunnel idle for >%s; shutting down wireproxy to free memory", idleTimeout.Round(time.Second))
-				m.Stop("idle_timeout")
-			}
+			m.reapIdleOnce()
 		}
 	}
+}
+
+func (m *WarpFallbackManager) reapIdleOnce() {
+	m.mu.Lock()
+	active := m.active
+	standby := m.standby
+	pool := m.pool
+	lastUsed := m.lastUsedAt
+	idleTimeout := m.idleTimeout
+	nowFn := m.nowFn
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
+	}
+	if active == nil {
+		m.mu.Unlock()
+		if standby != nil {
+			m.Stop("idle_timeout")
+		}
+		return
+	}
+	if idleTimeout <= 0 {
+		idleTimeout = 30 * time.Minute
+	}
+	ref := lastUsed
+	if ref.IsZero() {
+		ref = active.ConnectedAt
+	}
+	if now.Sub(ref) <= idleTimeout {
+		m.mu.Unlock()
+		return
+	}
+	if m.shouldHoldIdleTunnelLocked(active, pool) {
+		firstHoldLog := m.idleHoldLoggedGen != active.Generation
+		if firstHoldLog {
+			m.idleHoldLoggedGen = active.Generation
+		}
+		m.mu.Unlock()
+		if firstHoldLog {
+			m.logger.Printf("[warp-fallback] holding verified healthy WARP tunnel gen=%d (%s) past idle timeout (%s) while primary direct egress is still in cooldown",
+				active.Generation, active.Trace.Prefix64, idleTimeout.Round(time.Second))
+			m.store.RecordEvent(WarpLogEntry{
+				Event:    "idle_hold",
+				Endpoint: active.Trace.Endpoint,
+				IP:       active.Trace.IP,
+				Prefix64: active.Trace.Prefix64,
+				Colo:     active.Trace.Colo,
+				Reason:   "verified healthy tunnel kept alive while direct is in cooldown",
+			})
+		}
+		return
+	}
+	m.mu.Unlock()
+
+	m.logger.Printf("[warp-fallback] tunnel idle for >%s; shutting down wireproxy to free memory", idleTimeout.Round(time.Second))
+	m.Stop("idle_timeout")
 }
 
 func classifyRejectionReason(status int, body []byte) string {
